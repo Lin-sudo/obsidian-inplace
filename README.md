@@ -15,7 +15,7 @@
 - **Paragraphs at a glance.** Folded spacer rows make paragraphs easier to scan. Headings get their own spacing, and gaps around lists and at the start or end of a note follow the same layout rules.
 - **Navigation that matches what you see.** Arrow keys skip folded separators and can still stop on intentional full-height blank rows. Drag through a folded gap to select its source newline.
 - **Familiar writing shortcuts.** Enter starts a paragraph in body text and at the end of an ATX heading. Shift+Enter inserts a single newline. Enter on an empty top-level list item exits the list into a new paragraph.
-- **Remove an empty row in one keystroke.** Backspace on a full-height blank row removes the two source newlines around it. Undo restores them together.
+- **Join paragraphs in one keystroke.** Backspace at the start of a paragraph joins it to the previous one and puts the caret at the join. Backspace also removes a newly created empty paragraph in one edit.
 - **Built into Live Preview.** Use Obsidian's existing editor, theme, and Markdown files. Switch to Source mode whenever you want to inspect every newline.
 
 ## Install
@@ -29,7 +29,7 @@
    <vault>/.obsidian/plugins/obsidian-inplace/
    ```
 
-3. Restart Obsidian, open **Settings → Community plugins**, and enable **Inplace Markdown**.
+3. Restart Obsidian, open **Settings → Community plugins**, and enable **Obsidian Inplace Markdown**.
 4. Open a note in **Live Preview**. The spacing and shortcuts apply automatically.
 
 To update, replace the same three files and restart Obsidian.
@@ -38,14 +38,16 @@ To update, replace the same three files and restart Obsidian.
 
 | Action in Live Preview | Result |
 | --- | --- |
-| **Enter** in body text or at the end of an ATX heading | Start a paragraph. A Markdown paragraph boundary uses two newlines. |
-| **Shift+Enter** in body text or at the end of an ATX heading | Insert one newline. |
+| **Enter** in the middle of a paragraph | Split the paragraph with two Markdown newlines. The caret goes before the text in the second paragraph. |
+| **Enter** at the end of a paragraph or ATX heading | Open an editable empty paragraph below and put the caret at its start. |
+| **Shift+Enter** in body text or at the end of an ATX heading | Insert one newline and move the caret to the start of the next line. In body text it stays in the same paragraph. |
 | **↑ / ↓** across a gap | Skip folded separators and stop on full-height blank rows. |
 | **Click** a folded separator | Place the caret on a neighboring editable row. |
 | **Drag** across a folded separator | Include the original newline in the selection. |
-| **Backspace** on a full-height blank row | Delete the two newlines around that row. |
+| **Backspace** at the start of a continuation line | Remove the single newline. |
+| **Backspace** at the start of a paragraph or on a full-height blank row | Remove the paragraph boundary or the two newlines around the blank row. |
 
-A new empty paragraph remains editable while the caret is there. At the end of a note, pressing Backspace immediately after Enter removes the new paragraph break in one step.
+Empty paragraphs and empty continuation lines stay reachable when you move the caret away. Undo and redo restore the break and caret together. Adjacent breaks keep their individual types while the note is open. On reopening, runs of plain newlines follow the spacing rules below.
 
 ### How blank lines are displayed
 
@@ -72,7 +74,7 @@ npm test
 npm run test:obsidian
 ```
 
-The desktop integration suite launches Obsidian against a temporary vault. It covers one to ten blank lines before headings and body text, cursor movement, mouse selection, deletion, and list and end-of-file behavior.
+The desktop integration suite uses a temporary vault to verify paragraph splits, soft breaks, caret placement, Backspace, and undo and redo. It also covers one to ten blank lines, mouse selection, lists, headings, and end-of-file behavior.
 
 <details>
 <summary>Integration test options</summary>

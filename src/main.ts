@@ -1,72 +1,38 @@
 import { Plugin, editorLivePreviewField } from "obsidian";
+import { isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import {
-  EditorSelection, EditorState, MapMode, Prec, StateField,
-  type Range, type Text, type Transaction,
-} from "@codemirror/state";
+import { EditorSelection, EditorState, Prec, StateField, type Range, type Text } from "@codemirror/state";
 import { Decoration, Direction, EditorView, keymap, type DecorationSet } from "@codemirror/view";
+import { recordBreaks, typedBreaks, type BreakWidth } from "./breaks";
 import { gapRows, type GapRow } from "./gaps";
 import { followUnifiedTypography } from "./typography";
 
-interface Draft {
-  position: number;
-  breaks: 1 | 2;
-}
-
 interface Layout {
-  readonly draft: Draft | null;
   readonly headings: ReadonlySet<number>;
   readonly topLevelList: ReadonlySet<number>;
+  readonly breaksBefore: ReadonlyMap<number, number>;
   readonly separators: ReadonlySet<number>;
   readonly gapStarts: readonly number[];
   readonly structuredRows: ReadonlySet<number>;
   readonly decorations: DecorationSet;
 }
 
-const inactive: Layout = { draft: null, headings: new Set(), topLevelList: new Set(), separators: new Set(), gapStarts: [], structuredRows: new Set(), decorations: Decoration.none };
+const inactive: Layout = {
+  headings: new Set(), topLevelList: new Set(), breaksBefore: new Map(), separators: new Set(),
+  gapStarts: [], structuredRows: new Set(), decorations: Decoration.none,
+};
 const protectedLine = /(?:^|_)(?:HyperMD-(?:codeblock|frontmatter|table|quote)(?:_|$)|math(?:_|$)|math-block(?:_|$)|comment(?:_|$)|hmd-frontmatter(?:_|$))/i;
 const headingLine = /(?:^|_)HyperMD-header(?:_|$)/;
 const structuredToken = /(?:^|_)(?:HyperMD-(?:hr|html[^_]*|link-ref[^_]*)(?:_|$)|math-block(?:_|$)|link-reference(?:_|$))/i;
 const listLine = /(?:^|_)HyperMD-list-line(?:_|$)/;
 const blankLine = /^[ \t]*$/;
+const indentedCode = /^(?: {4}|\t)/;
 const atxHeading = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const emptyListItem = /^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+\[[ xX]\])?[ \t]*$/;
 const topLevelListLine = /(?:^|_)HyperMD-list-line-1(?:_|$)/;
 
 function livePreview(state: EditorState): boolean {
   return state.field(editorLivePreviewField, false) === true;
-}
-
-function draftAfter(transaction: Transaction, old: Layout): Draft | null {
-  const selection = transaction.newSelection;
-  // Keep the layout still while a mouse drag extends from a new empty paragraph.
-  if (!transaction.docChanged && old.draft !== null && transaction.isUserEvent("select.pointer") &&
-      !selection.main.empty) return old.draft;
-  if (selection.ranges.length !== 1 || !selection.main.empty) return null;
-  const line = transaction.newDoc.lineAt(selection.main.head);
-  if (line.length !== 0) return null;
-
-  // A deletion that lands on an existing blank line must not turn it into
-  // a new editing row. Tracking the preceding break also lets Backspace
-  // remove an actual draft without promoting the previous separator.
-  if (old.draft !== null && transaction.changes.mapPos(old.draft.position, -1, MapMode.TrackBefore) === line.from) {
-    return old.draft.position === line.from ? old.draft : { ...old.draft, position: line.from };
-  }
-  if (!transaction.docChanged || !transaction.isUserEvent("input") ||
-      transaction.isUserEvent("input.paste")) return null;
-
-  let breaks: 0 | 1 | 2 = 0;
-  transaction.changes.iterChanges((_fromA, _toA, fromB, toB, inserted) => {
-    if (inserted.lines < 2 || line.from <= fromB || line.from > toB) return;
-    const completePair = line.from >= fromB + 2 &&
-      transaction.newDoc.sliceString(line.from - 2, line.from) === "\n\n";
-    breaks = completePair ? 2 : 1;
-  });
-  if (breaks) return { position: line.from, breaks };
-  // A native empty-list exit can remove just the marker, leaving the
-  // already existing line ready for typing.
-  const previous = transaction.startState.doc.lineAt(transaction.startState.selection.main.head);
-  return emptyListItem.test(previous.text) ? { position: line.from, breaks: 1 } : null;
 }
 
 function lineDecoration(row: GapRow, heading: boolean, from: number): Range<Decoration> {
@@ -76,7 +42,9 @@ function lineDecoration(row: GapRow, heading: boolean, from: number): Range<Deco
   } }).range(from);
 }
 
-function buildLayout(state: EditorState, draft: Draft | null): Layout {
+const editableBlank = Decoration.line({ class: "inplace-native-empty" });
+
+function buildLayout(state: EditorState): Layout {
   const { doc } = state;
   const tree = syntaxTree(state);
   const lastParsedLine = doc.lineAt(Math.min(tree.length, doc.length)).number;
@@ -109,9 +77,29 @@ function buildLayout(state: EditorState, draft: Draft | null): Layout {
   const separators = new Set<number>();
   const gapStarts: number[] = [];
   const decorations: Range<Decoration>[] = [];
-  const draftPosition = draft?.position;
+  const breaksBefore = new Map<number, number>();
+  const breakEdges = new Set<number>();
+  for (const [from, width] of state.field(typedBreaks)) {
+    const left = doc.lineAt(from);
+    const right = doc.lineAt(from + width);
+    if (protectedRows.has(left.number) || protectedRows.has(right.number)) continue;
+    breakEdges.add(left.number);
+    breakEdges.add(right.number);
+    breaksBefore.set(right.from, from);
+  }
+
   const formatRun = (before: number, after: number) => {
     if (after - before <= 1) return;
+    // Existing Markdown still has a paragraph boundary when two prose rows
+    // surround one folded blank, even if neither break was typed in this session.
+    if (after - before === 2 && before > 0 && after <= doc.lines &&
+        !structuredRows.has(before) && !structuredRows.has(after)) {
+      const left = doc.line(before);
+      const right = doc.line(after);
+      if (!indentedCode.test(left.text) && !indentedCode.test(right.text)) {
+        breaksBefore.set(right.from, left.to);
+      }
+    }
     const heading = headingRows.has(before) || headingRows.has(after);
     for (const [index, row] of gapRows(after - before).entries()) {
       const line = doc.line(before + index + 1);
@@ -124,7 +112,10 @@ function buildLayout(state: EditorState, draft: Draft | null): Layout {
   let before = 0;
   for (let after = 1; after <= lastParsedLine; after++) {
     const line = doc.line(after);
-    if (line.from !== draftPosition && !protectedRows.has(after) && blankLine.test(line.text)) continue;
+    if (blankLine.test(line.text) && !protectedRows.has(after)) {
+      if (!breakEdges.has(after)) continue;
+      decorations.push(editableBlank.range(line.from));
+    }
     formatRun(before, after);
     before = after;
   }
@@ -132,21 +123,18 @@ function buildLayout(state: EditorState, draft: Draft | null): Layout {
   // following paragraph. Keep a completely blank document editable.
   if (before && tree.length >= doc.length) formatRun(before, doc.lines + 1);
 
-  if (draftPosition !== undefined && !protectedRows.has(doc.lineAt(draftPosition).number)) {
-    decorations.push(Decoration.line({ class: "inplace-native-draft" }).range(draftPosition));
-  }
-  return { draft, headings: headingRows, topLevelList, separators, gapStarts, structuredRows,
+  return { headings: headingRows, topLevelList, breaksBefore, separators, gapStarts, structuredRows,
     decorations: Decoration.set(decorations, true) };
 }
 
 const gapLayout = StateField.define<Layout>({
-  create: state => livePreview(state) ? buildLayout(state, null) : inactive,
+  create: state => livePreview(state) ? buildLayout(state) : inactive,
   update(layout, transaction) {
     if (!livePreview(transaction.state)) return inactive;
-    const draft = draftAfter(transaction, layout);
-    if (layout === inactive || transaction.docChanged || draft !== layout.draft ||
+    if (layout === inactive || transaction.docChanged ||
+        transaction.startState.field(typedBreaks, false) !== transaction.state.field(typedBreaks) ||
         syntaxTree(transaction.startState) !== syntaxTree(transaction.state)) {
-      return buildLayout(transaction.state, draft);
+      return buildLayout(transaction.state);
     }
     return layout;
   },
@@ -433,30 +421,32 @@ function caretAfterBlankDeletion(doc: Text, position: number): number {
   return following <= doc.lines ? doc.line(following).from : 0;
 }
 
-function deleteBlankRow(view: EditorView): boolean {
+function deleteBreak(view: EditorView): boolean {
   const { state } = view;
   if (!editorOwnsKeyboard(view) || state.readOnly || state.selection.ranges.length !== 1 ||
       !state.selection.main.empty) return false;
-  const line = state.doc.lineAt(state.selection.main.head);
-  const draft = state.field(gapLayout).draft;
-  const terminalDraft = line.length === 0 && line.from > 0 &&
-    line.from === state.doc.length && draft?.position === line.from;
-  if (!terminalDraft && (!isGap(state, line.from) || isSeparator(state, line.from) ||
-      line.from === 0 || line.to === state.doc.length)) return false;
-
-  const paired = terminalDraft && draft.breaks === 2 && line.from >= 2 &&
-    state.doc.sliceString(line.from - 2, line.from) === "\n\n";
-  const from = line.from - (paired ? 2 : 1);
-  const to = terminalDraft ? line.from : line.to + 1;
+  const { head } = state.selection.main;
+  const line = state.doc.lineAt(head);
+  const boundary = head === line.from ? state.field(gapLayout).breaksBefore.get(head) : undefined;
+  let from = boundary;
+  let to = head;
+  if (from === undefined) {
+    if (!isGap(state, line.from) || isSeparator(state, line.from) ||
+        line.from === 0 || line.to === state.doc.length) return false;
+    from = line.from - 1;
+    to = line.to + 1;
+  }
   const changes = state.changes({ from, to });
   view.dispatch({
-    changes, selection: { anchor: caretAfterBlankDeletion(changes.apply(state.doc), from) },
+    changes,
+    selection: { anchor: boundary ?? caretAfterBlankDeletion(changes.apply(state.doc), from) },
+    annotations: isolateHistory.of("full"),
     scrollIntoView: true, userEvent: "delete.backward",
   });
   return true;
 }
 
-function insertProseBreak(view: EditorView, paragraph: boolean): boolean {
+function insertProseBreak(view: EditorView, width: BreakWidth): boolean {
   const { state } = view;
   if (!editorOwnsKeyboard(view) || state.readOnly || state.selection.ranges.length !== 1) return false;
   const { from, to } = state.selection.main;
@@ -468,36 +458,29 @@ function insertProseBreak(view: EditorView, paragraph: boolean): boolean {
     element => element.getClientRects().length > 0,
   )) return false;
 
-  if (layout.structuredRows.has(line.number) || /^(?: {4}|\t)/.test(line.text)) {
+  let replaceFrom = from;
+  let breakFrom = from;
+  let insertWidth: BreakWidth = width;
+  if (layout.structuredRows.has(line.number) || indentedCode.test(line.text)) {
     if (from !== to || to !== line.to) return false;
-    if (paragraph && layout.topLevelList.has(line.number) && emptyListItem.test(line.text) &&
+    if (width === 2 && layout.topLevelList.has(line.number) && emptyListItem.test(line.text) &&
         line.number > 1 && !blankLine.test(state.doc.line(line.number - 1).text)) {
-      view.dispatch({
-        changes: { from: line.from, to, insert: state.lineBreak },
-        selection: { anchor: line.from + 1 }, scrollIntoView: true, userEvent: "input.inplace-list-exit",
-      });
-      return true;
+      // Reuse the newline before the empty item as half of the paragraph break.
+      replaceFrom = line.from;
+      breakFrom = line.from - 1;
+      insertWidth = 1;
+    } else if (!layout.headings.has(line.number) || !atxHeading.test(line.text)) {
+      return false;
     }
-    // A plain ATX heading starts body text below the heading. A caret
-    // inside its title, or a heading-like token in another block, stays native.
-    if (!layout.headings.has(line.number) || !atxHeading.test(line.text)) return false;
   }
 
-  let count = paragraph ? 2 : 1;
-  let followingBreak = 0;
-  if (paragraph && to === line.to && from > line.from && line.number < state.doc.lines) {
-    const next = state.doc.line(line.number + 1);
-    // Split a line already followed by a soft break by reusing that break.
-    if (!blankLine.test(next.text) && !layout.structuredRows.has(next.number)) {
-      count = 1;
-      followingBreak = 1;
-    }
-  }
   view.dispatch({
-    changes: { from, to, insert: state.lineBreak.repeat(count) },
-    selection: { anchor: from + count + followingBreak },
+    changes: { from: replaceFrom, to, insert: state.lineBreak.repeat(insertWidth) },
+    selection: { anchor: breakFrom + width },
+    effects: recordBreaks.of([{ from: breakFrom, width }]),
+    annotations: isolateHistory.of("full"),
     scrollIntoView: true,
-    userEvent: paragraph ? "input.inplace-paragraph" : "input.inplace-line",
+    userEvent: width === 2 ? "input.inplace-paragraph" : "input.inplace-line",
   });
   return true;
 }
@@ -506,6 +489,7 @@ export default class InplacePlugin extends Plugin {
   onload() {
     this.register(followUnifiedTypography(document));
     this.registerEditorExtension([
+      typedBreaks,
       gapLayout,
       gapSelection,
       redirectPointerCaret,
@@ -516,9 +500,9 @@ export default class InplacePlugin extends Plugin {
         { key: "ArrowDown", run: verticalMove(true, false), shift: verticalMove(true, true) },
         { key: "ArrowLeft", run: horizontalMove(false) },
         { key: "ArrowRight", run: horizontalMove(true) },
-        { key: "Backspace", run: deleteBlankRow },
-        { key: "Enter", run: view => insertProseBreak(view, true) },
-        { key: "Shift-Enter", run: view => insertProseBreak(view, false) },
+        { key: "Backspace", run: deleteBreak },
+        { key: "Enter", run: view => insertProseBreak(view, 2) },
+        { key: "Shift-Enter", run: view => insertProseBreak(view, 1) },
       ])),
     ]);
   }

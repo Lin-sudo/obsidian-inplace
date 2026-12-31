@@ -1,6 +1,6 @@
 {
   "name": "obsidian-inplace",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "scripts": {
     "build": "tsc --noEmit && node esbuild.mjs",
@@ -13,6 +13,7 @@
     "@codemirror/view": "^6"
   },
   "devDependencies": {
+    "@codemirror/commands": "^6.11.2",
     "@types/node": "^22",
     "esbuild": "^0.25",
     "obsidian": "^1",

@@ -65,6 +65,7 @@ try {
       [true, false].map(heading => writeFile(join(vault, `Gap${blanks}-${heading ? "heading" : "prose"}.md`),
         "养护清单\n\n" + gapIntro + "\n".repeat(blanks + 1) + (heading ? "## 浇水" : "浇水") + "\n\n正文"))),
     writeFile(join(vault, "Breaks.md"), "甲乙"),
+    writeFile(join(vault, "EditorBreaks.md"), ""),
     writeFile(join(vault, "Wrapped.md"), "这是一行会根据窗口宽度自动折行的正文。".repeat(24) + "\n\n下一段"),
     ...["main.js", "manifest.json", "styles.css"].map(file => copyFile(file, join(plugin, file))),
   ]);
@@ -172,8 +173,93 @@ ${electronLog}`);
       const { state } = app.workspace.activeLeaf.view.editor.cm;
       return state.doc.lineAt(state.selection.main.head).number;
     });
-    const draft = view.locator(".inplace-native-draft");
+    const empty = view.locator(".inplace-native-empty");
     const half = view.locator('[data-inplace-gap="half"]');
+
+    await open("EditorBreaks.md");
+    const withCaret = sample => ({ text: sample.replace("|", ""), head: sample.indexOf("|") });
+    const resetEditor = sample => window.evaluate(({ text, head }) => {
+      const cm = app.workspace.activeLeaf.view.editor.cm;
+      cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: text }, selection: { anchor: head } });
+      cm.focus();
+    }, withCaret(sample));
+    const expectEditor = async (sample, name) => {
+      const expected = withCaret(sample);
+      assert.equal(await contents(), expected.text, name);
+      assert.deepEqual(await selection(), { anchor: expected.head, head: expected.head, text: "" }, name);
+    };
+
+    for (const [name, key, before, after, separators, editable] of [
+      ["middle of a paragraph", "Enter", "甲|乙", "甲\n\n|乙", 1, 0],
+      ["middle of a paragraph", "Shift+Enter", "甲|乙", "甲\n|乙", 0, 0],
+      ["end of the note", "Enter", "甲乙|", "甲乙\n\n|", 1, 1],
+      ["end of the note", "Shift+Enter", "甲乙|", "甲乙\n|", 0, 1],
+      ["before the next paragraph", "Enter", "甲乙|\n\n丙", "甲乙\n\n|\n\n丙", 2, 1],
+      ["before the next paragraph", "Shift+Enter", "甲乙|\n\n丙", "甲乙\n|\n\n丙", 1, 1],
+      ["before a soft break", "Enter", "甲|\n乙", "甲\n\n|\n乙", 1, 1],
+      ["after a soft break", "Enter", "甲\n|乙", "甲\n\n\n|乙", 1, 1],
+      ["start of an existing paragraph", "Enter", "甲\n\n|乙", "甲\n\n\n\n|乙", 2, 1],
+      ["empty note", "Enter", "|", "\n\n|", 1, 2],
+    ]) {
+      const testCase = name + " / " + key;
+      await resetEditor(before);
+      await window.keyboard.press(key);
+      await expectEditor(after, testCase);
+      assert.equal(await half.count(), separators, testCase);
+      assert.equal(await empty.count(), editable, testCase);
+      await window.keyboard.press("Backspace");
+      await expectEditor(before, testCase + " / Backspace");
+    }
+
+    await resetEditor("甲\n\n|乙");
+    await window.keyboard.press("Backspace");
+    await expectEditor("甲|乙", "Backspace joins an existing prose boundary");
+
+    await resetEditor("甲|\n\n乙");
+    for (let count = 0; count < 3; count++) await window.keyboard.press("Enter");
+    await expectEditor("甲\n\n\n\n\n\n|\n\n乙", "Repeated Enter creates one editable block per press");
+    assert.equal(await half.count(), 4);
+    assert.equal(await empty.count(), 3);
+    for (const expected of [5, 3, 1]) {
+      await window.keyboard.press("ArrowUp");
+      assert.equal(await line(), expected);
+      assert.equal(await empty.count(), 3, "The empty blocks stay visible as the caret moves");
+    }
+    await settleGeometry();
+    const blankBlock = await empty.last().boundingBox();
+    await window.mouse.click(blankBlock.x + 15, blankBlock.y + blankBlock.height / 2);
+    assert.equal(await line(), 7);
+    for (const count of [2, 1, 0]) {
+      await window.keyboard.press("Backspace");
+      await expectEditor("甲" + "\n\n".repeat(count) + "|\n\n乙", "Backspace removes one empty block");
+      assert.equal(await empty.count(), count);
+    }
+
+    await resetEditor("甲|\n\n乙");
+    await window.keyboard.press("Shift+Enter");
+    await window.keyboard.press("Shift+Enter");
+    await expectEditor("甲\n\n|\n\n乙", "Consecutive soft breaks stay in the first paragraph");
+    assert.equal(await half.count(), 1);
+    assert.equal(await empty.count(), 2);
+    await window.keyboard.press("ArrowUp");
+    await expectEditor("甲\n|\n\n\n乙", "A blank line made with Shift+Enter remains reachable");
+    await window.keyboard.press("ArrowDown");
+    await window.keyboard.press("Backspace");
+    await expectEditor("甲\n|\n\n乙", "Backspace removes one soft break");
+    const undo = process.platform === "darwin" ? "Meta+z" : "Control+z";
+    const redo = process.platform === "darwin" ? "Meta+Shift+z" : "Control+Shift+z";
+    await window.keyboard.press(undo);
+    await expectEditor("甲\n\n|\n\n乙", "Undo restores the deleted soft break and its caret");
+    assert.equal(await empty.count(), 2);
+    await window.keyboard.press(redo);
+    await expectEditor("甲\n|\n\n乙", "Redo removes the same soft break again");
+    assert.equal(await empty.count(), 1);
+    await cursor(0);
+    await window.keyboard.insertText("新");
+    await cursor(3);
+    await window.keyboard.press("Backspace");
+    await expectEditor("新甲|\n\n乙", "An earlier edit moves the tracked break without losing it");
+    console.log("Paragraph and soft-break tests passed.");
 
     // Reopen a document with pre-existing trailing whitespace and no draft.
     await open("Tail.md");
@@ -189,7 +275,7 @@ ${electronLog}`);
     assert.equal(await line(), 4, "The bottom half at EOF routes back to the last editable row");
     await window.keyboard.press("Backspace");
     assert.equal(await contents(), "终点\n\n");
-    assert.equal(await draft.count(), 0);
+    assert.equal(await empty.count(), 0);
     assert.equal(await line(), 1);
     await window.keyboard.press("ArrowDown");
     assert.equal(await line(), 1);
@@ -197,17 +283,18 @@ ${electronLog}`);
     assert.equal(await line(), 1, "Right will not move onto the terminal half either");
     await window.keyboard.press("Enter");
     assert.equal(await contents(), "终点\n\n\n\n");
-    assert.equal(await draft.count(), 1);
+    assert.equal(await empty.count(), 1);
     await window.keyboard.press("ArrowUp");
-    assert.equal(await draft.count(), 0);
-    assert.equal(await gaps.count(), 4);
+    assert.equal(await line(), 1);
+    assert.equal(await empty.count(), 1, "The inserted blank stays editable after moving the caret");
+    assert.equal(await gaps.count(), 3);
 
     // A list can hold native items and folded outer separators in one view.
     await open("ListTail.md");
     await cursor((await contents()).length);
     await window.keyboard.press("Enter");
     assert.equal(await contents(), "- 第一项\n\n", "Enter exits a top-level empty list item into a real paragraph");
-    assert.equal(await draft.count(), 1);
+    assert.equal(await empty.count(), 1);
     assert.equal(await half.count(), 1);
     await window.keyboard.insertText("清单后的正文");
     assert.equal(await contents(), "- 第一项\n\n清单后的正文");
@@ -222,7 +309,7 @@ ${electronLog}`);
       await window.keyboard.press("Enter");
       assert.equal(await contents(), item + "\n\n", file);
       assert.equal(await half.count(), 1);
-      assert.equal(await draft.count(), 1);
+      assert.equal(await empty.count(), 1);
     }
     await open("NestedTail.md");
     await cursor((await contents()).length);
@@ -262,7 +349,7 @@ ${electronLog}`);
       await window.keyboard.press("Enter");
       assert.equal(await contents(), before + "\n\n", `Enter at heading level ${level}`);
       assert.equal(await view.locator(".inplace-native-heading-gap").count(), 1);
-      assert.equal(await draft.count(), 1);
+      assert.equal(await empty.count(), 1);
       await window.keyboard.press("Backspace");
       assert.equal(await contents(), before, "Backspace reverses a terminal paragraph break as a pair");
       assert.equal((await selection()).head, before.length);
@@ -401,13 +488,13 @@ ${electronLog}`);
     await cursor(4);
     await window.keyboard.press("Backspace");
     assert.equal(await window.evaluate(() => app.workspace.activeLeaf.view.editor.getValue()), "甲\n\n\n乙");
-    assert.equal(await view.locator(".inplace-native-draft").count(), 0, "Backspace does not create an editing row");
+    assert.equal(await view.locator(".inplace-native-empty").count(), 0, "Backspace does not create an editing row");
     const afterBackspace = await gapHeights();
     await window.keyboard.press("ArrowDown");
     assert.deepEqual(await gapHeights(), afterBackspace, "Moving away cannot change a row just edited by Backspace");
     await window.keyboard.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
     assert.equal(await window.evaluate(() => app.workspace.activeLeaf.view.editor.getValue()), "甲\n\n\n\n乙");
-    assert.equal(await view.locator(".inplace-native-draft").count(), 0);
+    assert.equal(await view.locator(".inplace-native-empty").count(), 0);
     assert.equal((await gapHeights()).length, 3);
 
     // Repeated deletion reduces the number of actual source breaks once per key.
@@ -416,7 +503,7 @@ ${electronLog}`);
       await window.keyboard.press("Backspace");
       assert.equal(await window.evaluate(() => app.workspace.activeLeaf.view.editor.getValue()),
         "甲" + "\n".repeat(remaining) + "乙");
-      assert.equal(await view.locator(".inplace-native-draft").count(), 0);
+      assert.equal(await view.locator(".inplace-native-empty").count(), 0);
       assert.equal((await gapHeights()).length, layouts);
     }
 
@@ -537,14 +624,14 @@ ${electronLog}`);
     await cursor("原段落".length);
     await window.keyboard.press("Enter");
     assert.equal(await window.evaluate(() => app.workspace.activeLeaf.view.editor.getValue()), "原段落\n\n");
-    assert.equal(await view.locator(".inplace-native-draft").count(), 1);
-    assert.equal(await gaps.count(), 1, "The new blank draft and the collapsed separator coexist");
+    assert.equal(await view.locator(".inplace-native-empty").count(), 1);
+    assert.equal(await gaps.count(), 1, "The new blank block and the collapsed separator coexist");
     await window.keyboard.press("Backspace");
-    assert.equal(await view.locator(".inplace-native-draft").count(), 0, "Deleting the newly inserted return closes its editing row");
+    assert.equal(await view.locator(".inplace-native-empty").count(), 0, "Deleting the newly inserted return closes its editing row");
     await cursor("原段落".length);
     await window.keyboard.press("Enter");
     await window.keyboard.insertText("下一段");
-    assert.equal(await view.locator(".inplace-native-draft").count(), 0);
+    assert.equal(await view.locator(".inplace-native-empty").count(), 0);
     await gaps.first().waitFor();
 
     await open("Breaks.md");
@@ -556,10 +643,6 @@ ${electronLog}`);
     await cursor(0);
     await window.keyboard.press("ArrowDown");
     assert.equal(await lineNumber(), 2, "The soft-break line remains keyboard reachable");
-    await cursor(1);
-    await window.keyboard.press("Enter");
-    assert.equal(await text(), "甲\n\n乙", "Enter promotes an existing soft break to a paragraph separator");
-    assert.equal(await gaps.count(), 1);
 
     await open("List.md");
     const firstItemEnd = listSample.indexOf("\n");
